@@ -1,0 +1,47 @@
+# Random exploration that starts from random frames of recorded demos
+# (e.g. gripper on the handle, drawer half open), so exploration data covers
+# task-relevant states that undirected exploration from reset rarely reaches.
+#
+#   MUJOCO_GL=egl CUDA_VISIBLE_DEVICES=7 MUJOCO_EGL_DEVICE_ID=7 OMP_NUM_THREADS=1 \
+#   python scripts/collect_sim_data.py --config configs/collection/robocasa_demo_random.yaml
+
+env:
+  simulator: robocasa
+  task: OpenDrawer
+  split: target
+  camera_names: [robot0_agentview_left, robot0_eye_in_hand, robot0_agentview_right]
+  image_size: [256, 256]
+  horizon: 200                 # env steps after the demo start frame (10 s)
+
+explorer:
+  name: random
+  kwargs:
+    noise: ou
+    scale: 0.6
+    pos_gain: 5.0
+    rot_gain: 2.0
+    gripper_switch_prob: 0.03
+
+start:
+  mode: demo_random            # start at a random frame of a demo
+  demo_task: null              # null => env.task
+  demo_split: target
+  demo_source: human
+  demo_episodes: null          # null => all demos (cycled)
+  min_remaining_steps: 40
+  demo_split_seed: 0           # episodes go to their demo's split (same as convert_robocasa_demos.py --seed 0)
+
+collection:
+  num_episodes: 20
+  seed: 1
+  num_workers: 4
+
+save:
+  output_root: data/robocasa_wm
+  dataset_name: robocasa_OpenDrawer_demoinit_random
+  down_sample: 4
+  val_fraction: 0.1
+  encode_latents: true
+  svd_path: external/stable-video-diffusion-img2vid
+  latent_size: [320, 320]
+  rotation_repr: axisangle_rel

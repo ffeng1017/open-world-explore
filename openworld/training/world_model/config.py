@@ -87,6 +87,9 @@ class LiberoWMArgs:
     num_history: int = 6
     action_dim: int = 7  # 6 EEF (xyz + axis-angle) + 1 gripper
     num_cams: int = 2  # agentview + wrist
+    # Optional: pick views by the "cam" name stored in each annotation's
+    # latent_videos list (in this order). None => first num_cams entries.
+    camera_names: tuple[str, ...] | None = None
 
     text_cond: bool = True
     frame_level_cond: bool = True
@@ -113,6 +116,8 @@ class LiberoWMArgs:
     single_bs_mode: bool = False
 
     def __post_init__(self) -> None:
+        if self.camera_names is not None and len(self.camera_names) != self.num_cams:
+            raise ValueError(f"camera_names has {len(self.camera_names)} entries but num_cams={self.num_cams}")
         self.output_dir = f"checkpoints/wm_libero/{self.tag}"
         self.wandb_run_name = self.tag
         # Per-camera latent shape after SVD VAE 8x downsample.

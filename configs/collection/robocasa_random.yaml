@@ -1,0 +1,55 @@
+# Random (OU-noise) arm exploration in RoboCasa kitchens, written in the
+# world-model training format.
+#
+#   MUJOCO_GL=egl CUDA_VISIBLE_DEVICES=7 MUJOCO_EGL_DEVICE_ID=7 OMP_NUM_THREADS=1 \
+#   python scripts/collect_sim_data.py --config configs/collection/robocasa_random.yaml
+#
+# Output: <save.output_root>/<save.dataset_name>/{annotation,latent_videos,raw_videos,extras,meta}
+
+env:
+  simulator: robocasa
+  task: OpenDrawer             # any RoboCasa env name (atomic or composite)
+  split: target                # kitchen scenes: target (10 fixed kitchens, same as the target demos) | pretrain | all
+  camera_names: [robot0_agentview_left, robot0_eye_in_hand, robot0_agentview_right]
+  image_size: [256, 256]       # render size (RoboCasa datasets use 256x256)
+  horizon: null                # env steps at 20 Hz; null => RoboCasa task horizon (OpenDrawer: 750)
+  settle_steps: 0              # neutral steps after reset before recording
+  clutter_mode: 1              # counter clutter as in the RoboCasa365 demos (env default would be 0)
+
+explorer:
+  name: random                 # registered explorer name
+  module: null                 # module(s) to import first, e.g. my_pkg.my_explorer (registers custom explorers)
+  kwargs:
+    noise: ou                  # ou (smooth) | uniform (i.i.d.)
+    scale: 1.0
+    ou_theta: 0.15
+    ou_sigma: 0.35
+    pos_gain: 5.0              # pull toward the start position (action units per m; ~13 cm typical excursion)
+    rot_gain: 2.0              # pull toward the start orientation (action units per rad)
+    gripper_switch_prob: 0.03
+    move_base: false
+
+start:
+  mode: reset                  # reset | demo_start | demo_random
+
+collection:
+  num_episodes: 40
+  seed: 0
+  num_workers: 4               # one process each (own EGL context + SVD VAE on the GPU)
+  stop_on_success: false
+
+save:
+  output_root: data/robocasa_wm
+  dataset_name: robocasa_OpenDrawer_random
+  down_sample: 4               # 20 Hz env -> 5 Hz world model
+  val_fraction: 0.1
+  write_raw: true
+  encode_latents: true
+  svd_path: external/stable-video-diffusion-img2vid
+  latent_size: [320, 320]      # must match height/width in the training config
+  device: cuda
+  rotation_repr: axisangle_rel # axisangle_rel (7-D, default) | axisangle (LIBERO-style) | rot6d (10-D)
+  save_sim_states: true
+  save_model_xml: true
+  num_history: 6
+  num_frames: 5

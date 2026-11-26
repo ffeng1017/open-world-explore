@@ -1,0 +1,39 @@
+# Open-loop replay of demo actions from each demo's first frame. With
+# noise_std: 0 this should reproduce the demos (pipeline check: action layout,
+# controller config, scene restore). With noise_std > 0 it is a
+# "perturbed expert" exploration baseline.
+#
+#   MUJOCO_GL=egl CUDA_VISIBLE_DEVICES=7 MUJOCO_EGL_DEVICE_ID=7 OMP_NUM_THREADS=1 \
+#   python scripts/collect_sim_data.py --config configs/collection/robocasa_replay.yaml
+
+env:
+  simulator: robocasa
+  task: OpenDrawer
+  split: target
+  camera_names: [robot0_agentview_left, robot0_eye_in_hand, robot0_agentview_right]
+  image_size: [256, 256]
+
+explorer:
+  name: replay
+  kwargs:
+    noise_std: 0.0
+    noise_parts: [right]
+
+start:
+  mode: demo_start
+  demo_split: target
+  demo_source: human
+  demo_episodes: [0, 1, 2, 3, 4]
+
+collection:
+  num_episodes: 5
+  seed: 2
+  num_workers: 4
+
+save:
+  output_root: data/robocasa_wm
+  dataset_name: robocasa_OpenDrawer_replay
+  down_sample: 4
+  val_fraction: 0.0            # pipeline check, not meant for training
+  encode_latents: false
+  rotation_repr: axisangle_rel

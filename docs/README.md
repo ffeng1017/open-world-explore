@@ -43,4 +43,5 @@ sbatch bash_scripts/eval_wm.sbatch --wm ar
 | [MODELS.md](MODELS.md) | World-model × function support matrix |
 | [TRAIN_POLICY.md](TRAIN_POLICY.md) | Training / loading policy checkpoints |
 | [LIBERO.md](LIBERO.md) | LIBERO benchmark specifics |
+| [ROBOCASA.md](ROBOCASA.md) | RoboCasa sim env, exploration interface, data collection / demo conversion for WM training |
 | [world_model_training/](world_model_training/) | AR world-model training (self-forcing, etc.) |

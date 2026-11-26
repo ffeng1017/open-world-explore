@@ -51,6 +51,14 @@ def main() -> None:
         help="One or more processed LIBERO suite names. Stats are pooled.",
     )
     ap.add_argument("--output", type=Path, required=True)
+    ap.add_argument(
+        "--quantile",
+        type=float,
+        default=0.01,
+        help="Lower bound quantile q; bounds are [q, 1-q] (default 0.01 = p01/p99, the LIBERO "
+             "setting). Pooled datasets with different spreads need a smaller q (e.g. 0.001) or "
+             "the wider ones get clipped.",
+    )
     args = ap.parse_args()
 
     pooled = []
@@ -62,12 +70,16 @@ def main() -> None:
     if not pooled:
         raise SystemExit("No LIBERO data found.")
     data = np.concatenate(pooled, axis=0)
-    p01 = np.quantile(data, 0.01, axis=0).tolist()
-    p99 = np.quantile(data, 0.99, axis=0).tolist()
+    if not 0.0 <= args.quantile < 0.5:
+        raise SystemExit("--quantile must be in [0, 0.5)")
+    p01 = np.quantile(data, args.quantile, axis=0).tolist()
+    p99 = np.quantile(data, 1.0 - args.quantile, axis=0).tolist()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with open(args.output, "w") as f:
-        json.dump({"state_01": p01, "state_99": p99}, f, indent=2)
-    print(f"wrote {args.output} from {len(data)} timesteps across {len(pooled)} suite(s)")
+        json.dump({"state_01": p01, "state_99": p99, "quantile": args.quantile}, f, indent=2)
+    clipped = ((data < np.asarray(p01)) | (data > np.asarray(p99))).mean(axis=0)
+    print(f"wrote {args.output} from {len(data)} timesteps across {len(pooled)} suite(s); "
+          f"fraction outside bounds per dim: {np.round(clipped, 4).tolist()}")
 
 
 if __name__ == "__main__":

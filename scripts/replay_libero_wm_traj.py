@@ -54,7 +54,9 @@ from openworld.world_models.ctrl_world import CrtlWorld, CtrlWorldDiffusionPipel
 
 
 def list_suites(data_root: str) -> list[str]:
-    return sorted(p.name for p in Path(data_root).iterdir() if (p / "annotation").is_dir())
+    # only datasets that have latents (e.g. skip raw-video-only pipeline checks)
+    return sorted(p.name for p in Path(data_root).iterdir()
+                  if (p / "annotation").is_dir() and (p / "latent_videos").is_dir())
 
 
 def list_episode_ids(data_root: str, suite: str, split: str) -> list[str]:
@@ -71,6 +73,13 @@ def load_full_episode(
         label = json.load(f)
 
     cam_specs = label["latent_videos"]
+    wanted = getattr(args, "camera_names", None)
+    if wanted:  # select views by name, same as LiberoLatentDataset
+        by_name = {c.get("cam"): c for c in cam_specs}
+        missing = [c for c in wanted if c not in by_name]
+        if missing:
+            raise ValueError(f"{episode_id}: no latents for cameras {missing}")
+        cam_specs = [by_name[c] for c in wanted]
     if len(cam_specs) < args.num_cams:
         raise ValueError(f"{episode_id}: {len(cam_specs)} cameras < num_cams={args.num_cams}")
 
@@ -246,6 +255,9 @@ def main() -> None:
     p.add_argument("--video_fps", type=int, default=5, help="5 = real time at the 5 Hz WM rate.")
     p.add_argument("--svd_model_path", default="external/stable-video-diffusion-img2vid")
     p.add_argument("--clip_model_path", default="external/clip-vit-base-patch32")
+    p.add_argument("--config", default=None,
+                   help="Training config (.py with get_args()); its views / sizes / action_dim are used "
+                        "instead of the LIBERO defaults (needed for RoboCasa 3-view models).")
     a = p.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -253,13 +265,22 @@ def main() -> None:
               if a.suites else list_suites(a.data_root))
     out_root = Path(a.output_dir) if a.output_dir else Path(a.checkpoint).resolve().parent / "replay"
 
+    model_kw = dict(num_cams=2, num_frames=5, num_history=6, action_dim=7, height=320, width=320,
+                    camera_names=None)
+    if a.config:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("wm_cfg", a.config)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cfg = mod.get_args()
+        model_kw = {k: getattr(cfg, k) for k in model_kw}
     args = LiberoWMArgs(
         svd_model_path=a.svd_model_path, clip_model_path=a.clip_model_path,
         dataset_root_path=a.data_root, dataset_meta_info_path=a.stat_root,
         dataset_names="+".join(suites), dataset_cfgs="+".join(suites),
         prob=tuple([1.0 / len(suites)] * len(suites)),
-        num_cams=2, num_frames=5, num_history=6, action_dim=7, down_sample=1,
-        flow_map_type="flow_matching", distance_conditioning=False, tag="libero_replay",
+        down_sample=1, flow_map_type="flow_matching", distance_conditioning=False, tag="libero_replay",
+        **model_kw,
     )
 
     print(f"[replay] loading checkpoint {a.checkpoint}")

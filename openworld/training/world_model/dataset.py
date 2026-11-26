@@ -81,20 +81,34 @@ class LiberoLatentDataset(Dataset):
                 f"len(prob)={len(self.prob)} != len(dataset_names)={len(dataset_names)}"
             )
 
-        for dataset_name, dataset_cfg in zip(dataset_names, dataset_cfgs):
+        cams = getattr(args, "camera_names", None)
+        if cams and len(cams) != args.num_cams:
+            raise ValueError(f"camera_names has {len(cams)} entries but num_cams={args.num_cams}")
+
+        kept_prob = []
+        for dataset_name, dataset_cfg, p in zip(dataset_names, dataset_cfgs, self.prob):
             sample_path = os.path.join(dataset_root, dataset_cfg, f"{mode}_sample.json")
             with open(sample_path) as f:
                 samples = json.load(f)
+            if not samples:
+                # An empty split would crash __getitem__ (index % 0) whenever it is drawn.
+                if mode == "train":
+                    raise ValueError(f"{sample_path} is empty: dataset {dataset_name!r} has no {mode} samples")
+                print(f"[LiberoLatentDataset {mode}] {dataset_name}: 0 samples -- skipped for {mode}")
+                continue
             self.samples_all.append(samples)
             self.samples_len.append(len(samples))
             self.dataset_path_all.append(
                 [os.path.join(dataset_root, dataset_name) for _ in samples]
             )
             self.norm_all.append(_load_stat(meta_root, dataset_name))
+            kept_prob.append(p)
             print(f"[LiberoLatentDataset {mode}] {dataset_name}: {len(samples)} samples")
 
         if not self.samples_all:
-            raise RuntimeError("No LIBERO datasets found.")
+            raise RuntimeError(f"No dataset has {mode} samples ({args.dataset_names}).")
+        total = float(sum(kept_prob))
+        self.prob = [p / total for p in kept_prob]
         self.max_id = max(self.samples_len)
 
     def __len__(self) -> int:
@@ -179,6 +193,14 @@ class LiberoLatentDataset(Dataset):
             dtype=torch.float32,
         )
         cam_specs = label.get("latent_videos", [])
+        wanted = getattr(self.args, "camera_names", None)
+        if wanted:
+            # Select views by name (simulator datasets record "cam" for each latent).
+            by_name = {spec.get("cam"): spec for spec in cam_specs}
+            missing = [c for c in wanted if c not in by_name]
+            if missing:
+                raise ValueError(f"{ann_file} has no latents for cameras {missing}; has {sorted(by_name)}")
+            cam_specs = [by_name[c] for c in wanted]
         if len(cam_specs) < self.args.num_cams:
             raise ValueError(
                 f"{ann_file} declares {len(cam_specs)} cameras but config asks for {self.args.num_cams}"
