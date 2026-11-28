@@ -37,6 +37,18 @@ class LiberoWMArgs:
     svd_model_path: str = "external/stable-video-diffusion-img2vid"
     clip_model_path: str = "external/clip-vit-base-patch32"
     ckpt_path: str | None = None  # initial WM weights, e.g. checkpoint-10000.pt
+    # The action encoder's first layer of ckpt_path may have another input
+    # width (e.g. a 7-D checkpoint in a 22-D model): it keeps its fresh init,
+    # with a warning. Optionally copy columns of that first layer:
+    # ckpt_action_map[j] = checkpoint input column for new input j, -1 = zero
+    # (e.g. (0, 1, 2, 3, 4, 5) + (-1,) * 16 keeps the pose inputs of a 7-D model).
+    ckpt_action_map: tuple[int, ...] | None = None
+    # Any other tensor whose shape differs raises, unless its key starts with
+    # one of these prefixes (then it keeps the fresh init, with a warning).
+    ckpt_allow_shape_mismatch: tuple[str, ...] = ()
+    # Refuse to start when the planned checkpoints (max_train_steps //
+    # checkpointing_steps x weights + AdamW state) do not fit on output_dir's disk.
+    checkpoint_disk_check: bool = True
     # Optional AdamW optimizer state saved by a previous run (see train_wm.py
     # `optimizer-<step>.pt`). Carries momentum/variance across orchestrated
     # FT cycles so each cycle isn't ~hundreds of steps of warm-up noise.

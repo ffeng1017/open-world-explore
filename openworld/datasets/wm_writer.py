@@ -116,10 +116,102 @@ def wm_conditioning(
     return cart, gripper_opening(gripper_qpos).astype(np.float32)
 
 
+#: ``SimEnv.conditioning_spec()`` default: one arm, parallel gripper, robot-base frame (RoboCasa)
+DEFAULT_CONDITIONING_SPEC: dict[str, Any] = {
+    "frame": "base",
+    "arms": [{"name": "right", "pos": "eef_pos", "quat": "eef_quat", "gripper": "gripper_qpos", "gripper_repr": "opening"}],
+}
+#: per-arm gripper features: ``opening`` -> 1 value per arm, ``hand_joints`` -> every hand joint
+GRIPPER_REPRS = ("opening", "hand_joints")
+
+
+def is_default_conditioning(spec: Mapping[str, Any] | None) -> bool:
+    """True for ``None`` or the RoboCasa layout (7-D datasets keep their original annotations)."""
+    return spec is None or json.loads(json.dumps(dict(spec), default=_json_default)) == DEFAULT_CONDITIONING_SPEC
+
+
+def conditioning_from_states(
+    st: Mapping[str, np.ndarray],
+    conditioning_spec: Mapping[str, Any] | None = None,
+    rotation_repr: str = "axisangle_rel",
+):
+    """Stacked states + ``SimEnv.conditioning_spec()`` -> ``cartesian, gripper, layout``.
+
+    ``cartesian`` is ``concat over arms of [pos (3), rotation_features(quat)]``;
+    ``gripper`` is ``concat over arms of`` the gripper feature: ``opening``
+    (:func:`gripper_opening`, one value) or ``hand_joints`` (the measured
+    joint vector, e.g. 16 for an Allegro hand). With one arm and an opening
+    the gripper stays ``(T,)``, exactly what :func:`wm_conditioning` returns;
+    otherwise it is ``(T, n)``. ``layout`` names the blocks of the vector the
+    trainer builds (``concat([cartesian, gripper])``), e.g.
+    ``[["right_pos", 3], ["right_rot", 3], ["right_hand", 16]]``.
+    """
+    spec = conditioning_spec or DEFAULT_CONDITIONING_SPEC
+    arms = list(spec.get("arms") or [])
+    if not arms:
+        raise ValueError("conditioning_spec has no arms")
+    carts, grips, lay_c, lay_g = [], [], [], []
+    for i, arm in enumerate(arms):
+        name = arm.get("name") or f"arm{i}"
+        for field in ("pos", "quat", "gripper"):
+            if arm.get(field) not in st:
+                raise KeyError(f"conditioning_spec arm {name!r} needs state key {arm.get(field)!r}; "
+                               f"the state has {sorted(st)}")
+        pos = np.asarray(st[arm["pos"]], dtype=np.float32)
+        rot = rotation_features(st[arm["quat"]], rotation_repr)
+        carts += [pos, rot]
+        lay_c += [[f"{name}_pos", int(pos.shape[-1])], [f"{name}_rot", int(rot.shape[-1])]]
+        repr_ = arm.get("gripper_repr", "opening")
+        if repr_ == "opening":
+            g = gripper_opening(st[arm["gripper"]]).astype(np.float32)[..., None]
+            lay_g.append([f"{name}_gripper", 1])
+        elif repr_ == "hand_joints":
+            g = np.asarray(st[arm["gripper"]], dtype=np.float32)
+            g = g.reshape(g.shape[0], -1)
+            lay_g.append([f"{name}_hand", int(g.shape[-1])])
+        else:
+            raise ValueError(f"unknown gripper_repr {repr_!r} for arm {name!r}; choose from {GRIPPER_REPRS}")
+        grips.append(g)
+    cart = np.concatenate(carts, axis=-1)
+    grip = np.concatenate(grips, axis=-1)
+    if len(arms) == 1 and arms[0].get("gripper_repr", "opening") == "opening":
+        grip = grip[..., 0]
+    return cart, grip, lay_c + lay_g
+
+
 def stack_states(states: Sequence[Mapping[str, np.ndarray]]) -> dict[str, np.ndarray]:
     """List of per-step ``obs["state"]`` dicts -> dict of (T, d) arrays."""
     keys = states[0].keys()
     return {k: np.stack([np.asarray(s[k], dtype=np.float32) for s in states]) for k in keys}
+
+
+# ---------------------------------------------------------------------------
+# Renderer-failure guard
+# ---------------------------------------------------------------------------
+
+
+class BlankFrameError(RuntimeError):
+    """A rendered frame has a single pixel value (EGL failure on a busy GPU, not real data)."""
+
+
+def is_blank_frame(frame: np.ndarray) -> bool:
+    f = np.asarray(frame)
+    return f.size > 0 and f.min() == f.max()
+
+
+def assert_frames_not_blank(frames: Mapping[str, Sequence[np.ndarray]], where: str = "") -> None:
+    """Raise :class:`BlankFrameError` if any frame of any camera is a single value."""
+    for cam, seq in frames.items():
+        arr = np.asarray(seq if not isinstance(seq, (list, tuple)) else np.stack(list(seq)))
+        if arr.ndim < 3 or len(arr) == 0:
+            continue
+        flat = arr.reshape(len(arr), -1)
+        bad = np.flatnonzero(flat.min(axis=1) == flat.max(axis=1))
+        if len(bad):
+            raise BlankFrameError(
+                f"{where}camera {cam!r}: {len(bad)}/{len(arr)} frames are a single value "
+                f"(first at frame {int(bad[0])}, value {int(flat[bad[0], 0])}); the renderer failed"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -231,15 +323,19 @@ def write_wm_episode(
     traj_arrays: Mapping[str, np.ndarray] | None = None,
     ep_meta: Mapping[str, Any] | None = None,
     model_xml: str | None = None,
+    check_blank_frames: bool = False,
 ) -> Path:
     """Write one episode. ``frames[cam]`` is ``(T, H, W, 3) uint8`` at the WM rate.
 
-    ``cartesian`` (T, 6) and ``gripper`` (T,) are the conditioning signal the
-    trainer reads; ``extra_state`` adds more per-frame arrays as
+    ``cartesian`` (T, 6) and ``gripper`` (T,) -- or (T, n) for several arms or
+    dexterous hands -- are the conditioning signal the trainer reads;
+    ``extra_state`` adds more per-frame arrays as
     ``observation.state.<name>`` (ignored by the current trainer, kept for
     other conditioning choices). Camera order in ``frames`` is the order of
     ``latent_videos`` in the annotation, which is the order the trainer stacks
     views in (it takes the first ``num_cams`` unless ``camera_names`` is set).
+    ``check_blank_frames`` raises :class:`BlankFrameError` before anything is
+    written if a frame is a single value (a failed render).
     """
     dataset_root = Path(dataset_root)
     cams = list(frames.keys())
@@ -249,6 +345,8 @@ def write_wm_episode(
             raise ValueError(f"camera {cam}: {len(frames[cam])} frames but {T} state rows")
     if len(gripper) != T:
         raise ValueError(f"gripper has {len(gripper)} rows but cartesian has {T}")
+    if check_blank_frames:
+        assert_frames_not_blank(frames, where=f"episode {episode_id}: ")
 
     latent_meta: list[dict[str, str]] = []
     if encoder is not None:
@@ -324,21 +422,42 @@ def write_sim_episode(
     traj_arrays: Mapping[str, np.ndarray] | None = None,
     ep_meta: Mapping[str, Any] | None = None,
     model_xml: str | None = None,
+    conditioning_spec: Mapping[str, Any] | None = None,
+    check_blank_frames: bool = False,
 ) -> Path:
     """Write a simulator episode given WM-rate frames and ``obs["state"]`` dicts.
 
-    Builds the conditioning signal from ``eef_pos`` / ``eef_quat`` /
-    ``gripper_qpos`` (robot-base frame) and keeps every raw state key as
-    ``observation.state.raw_<key>`` for other conditioning choices.
+    Builds the conditioning signal from the state keys named by
+    ``conditioning_spec`` (``SimEnv.conditioning_spec()``; default: RoboCasa's
+    ``eef_pos`` / ``eef_quat`` / ``gripper_qpos`` in the robot-base frame), see
+    :func:`conditioning_from_states`, and keeps every raw state key as
+    ``observation.state.raw_<key>`` for other conditioning choices. A
+    non-default spec also records ``gripper_repr``, ``conditioning_layout``
+    (blocks of ``concat([cartesian, gripper])``), ``conditioning_dim`` and the
+    spec itself in the annotation.
     """
     st = stack_states(states)
-    cart, grip = wm_conditioning(st["eef_pos"], st["eef_quat"], st["gripper_qpos"], rotation_repr)
+    cart, grip, layout = conditioning_from_states(st, conditioning_spec, rotation_repr)
     ann = {
         "rotation_repr": rotation_repr,
         "rotation_ref_quat_xyzw": list(ROT_REF_QUAT_XYZW) if rotation_repr == "axisangle_rel" else None,
-        "cartesian_frame": "robot_base",
-        "gripper_scalar": "half finger separation (q0 - q1) / 2 [m]",
     }
+    if is_default_conditioning(conditioning_spec):
+        ann["cartesian_frame"] = "robot_base"
+        ann["gripper_scalar"] = "half finger separation (q0 - q1) / 2 [m]"
+    else:
+        spec = json.loads(json.dumps(dict(conditioning_spec), default=_json_default))
+        frame = spec.get("frame", "base")
+        reprs = sorted({a.get("gripper_repr", "opening") for a in spec["arms"]})
+        ann["cartesian_frame"] = "robot_base" if frame == "base" else frame
+        ann["gripper_repr"] = reprs[0] if len(reprs) == 1 else "mixed"
+        ann["conditioning_layout"] = layout
+        ann["conditioning_dim"] = int(sum(d for _, d in layout))
+        ann["conditioning_spec"] = spec
+        if "opening" in reprs:
+            ann["gripper_scalar"] = "half finger separation (q0 - q1) / 2 [m]"
+        if "hand_joints" in reprs:
+            ann["hand_joints_desc"] = "measured hand joint positions [rad], per arm, in actuator order"
     ann.update(extra_annotation or {})
     return write_wm_episode(
         dataset_root=dataset_root,
@@ -356,6 +475,7 @@ def write_sim_episode(
         traj_arrays=traj_arrays,
         ep_meta=ep_meta,
         model_xml=model_xml,
+        check_blank_frames=check_blank_frames,
     )
 
 

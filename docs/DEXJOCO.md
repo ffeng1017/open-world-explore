@@ -1,8 +1,10 @@
 # DexJoCo: notes for a second SimEnv backend
 
-Survey of [DexJoCo](https://github.com/brave-eai/dexjoco) (MIT; arXiv 2605.16257) as the next backend for `openworld/sim` after RoboCasa (see [ROBOCASA.md](ROBOCASA.md)). Status: **surveyed and run headless, no backend implemented yet**.
+Survey of [DexJoCo](https://github.com/brave-eai/dexjoco) (MIT; arXiv 2605.16257) as the next backend for `openworld/sim` after RoboCasa (see [ROBOCASA.md](ROBOCASA.md)).
 
-Everything below comes from the code at commit `8d23b0f` (2026-05, "Add LeRobot and Zarr data conversion toolkit") and from runs on a Linux H200 server: the env runs headless in its own uv venv; random-action rollouts were run for water_plant (single-arm) and bimanual_hanoi, and a reset-only sweep covered all 11 tasks. Exact snapshot/restore works, but needs a different method than `RoboCasaEnv` (section 5). The probe scripts used are not part of this repo.
+**Status.** `openworld/sim/dexjoco_env.py` (`make_env("dexjoco", ...)`) implements the six **single-arm** tasks with reset-based starts, in a `delta` (explorer) and a `native` action mode, with exact snapshot/restore. It runs in its own venv (section 11; API in section 12, measured behaviour in section 13). The collector, writer, checker, norm stats and world-model training handle it end to end (22-D conditioning, 2 cameras): **section 14 is the how-to**. Not implemented yet: bimanual tasks (`NotImplementedError`), the `abs_rotvec` mode, demo-started episodes and demo conversion.
+
+Sections 1-10 are the survey. They come from the code at commit `8d23b0f` (2026-05, "Add LeRobot and Zarr data conversion toolkit") and from runs on a Linux H200 server: the env runs headless in its own uv venv; random-action rollouts were run for water_plant (single-arm) and bimanual_hanoi, and a reset-only sweep covered all 11 tasks. Exact snapshot/restore works, but needs a different method than `RoboCasaEnv` (section 5). The probe scripts used are not part of this repo.
 
 ## 1. What DexJoCo is (from code)
 - **Robots.** Each arm is a Franka Panda (7-DoF, MJCF from mujoco_menagerie) carrying a Wonik **Allegro hand** (16-DoF). Bimanual tasks use two of these.
@@ -214,9 +216,10 @@ LeRobot sizes per task (GB, rand_obj / rand_full). Frame counts other than water
 | bimanual_hanoi | 3.47 / 4.57 | ~106k |
 
 ## 9. Mapping plan: `openworld/sim/dexjoco_env.py` (`DexJoCoEnv(SimEnv)`)
+The original plan, kept for reference. What was built, and where it differs, is in sections 12-13 (single-arm only; delta leash and workspace added; `abs_rotvec` and demo starts not built yet).
 - **Construction.**
   - Call `CONFIG_MAPPING[task]().get_environment(policy_mode=True, render_mode="rgb_array", randomize=(regime=="rand_full"), seed=seed, randomize_dynamics=dyn)`, then set `raw.hz = inf`.
-  - Turn off the env's own rendering: `render_mode="none"` for water_plant, `image_obs=False` for the 7 envs that accept it, and stubbing `raw.render`/`MujocoRenderer` for click_mouse, hammer_nail and pinch_tongs.
+  - Turn off the env's own rendering by replacing `MujocoRenderer` in **every** `dexjoco.sim.envs.panda_*` module with a no-op stub before construction. (`image_obs=False` / `render_mode="none"` is not enough: pick_bucket's `image_obs` guard is commented out and it keeps rendering 4 cameras at 640, and click_mouse, hammer_nail and pinch_tongs have no switch at all.)
   - Render `camera_names` yourself with one `mujoco.Renderer(m, H, W)`, using the model-camera map in section 3. Make shadows a flag.
   - Set `control_freq = 1/control_dt = 50.0` (true sim rate) and record `dataset_fps=30` in the metadata.
   - For world-model data, `down_sample=10` gives 5 Hz, i.e. 0.2 s of sim time per frame, the same spacing as RoboCasa at 20 Hz / 4. Use 5 if you want finer dexterous motion.
@@ -268,3 +271,245 @@ LeRobot sizes per task (GB, rand_obj / rand_full). Frame counts other than water
 - `__del__` prints `EGL_NOT_INITIALIZED` noise at interpreter exit. It is harmless; call `env.close()`.
 - Hold actions: send the current target pose, not zeros. Zeros keep the pose but set every hand joint to 0.
 - For a rand_full scene the `front` key disappears (it becomes `random_camera`); map it explicitly.
+
+## 11. Setup: the DexJoCo venv
+DexJoCo cannot live in the main venv: robocasa asserts `mujoco==3.3.1` and `numpy==2.2.5` at import, while DexJoCo pins `mujoco==3.4.0`, `numpy==1.26.4` and `gymnasium==1.0.0`. RoboCasa stays in `~/proj/venv`; DexJoCo collection, latent encoding and its tests run in a second venv that also has torch, so sim, renderer and SVD-VAE share one process.
+
+```bash
+git clone https://github.com/brave-eai/dexjoco ~/proj/dexjoco        # tested at 8d23b0f
+bash scripts/setup_dexjoco_venv.sh                                    # -> /data/yc/venvs/dexjoco
+# options (or env vars): --venv DIR  --dexjoco-src DIR (default ~/proj/dexjoco/dexjoco)
+#                        --repo DIR (checkout installed editable)  --python 3.11
+# UV_CACHE_DIR defaults to /data/yc/cache/uv: keep it on the venv's filesystem so uv hardlinks
+```
+- `requirements/dexjoco.txt` is a full freeze (146 packages, CPython 3.11, Linux x86_64): DexJoCo's pins plus torch 2.7.1 (PyPI's CUDA 12.6 build), torchvision 0.22.1, diffusers 0.34.0, transformers 4.53.2, huggingface-hub 0.36.2, pandas 2.3.3 and the other openworld runtime deps at the main-venv versions. No robosuite, robocasa or lerobot.
+- The script syncs the venv to exactly that file (`uv pip sync`), then installs dexjoco and openworld editable with `--no-deps`, and checks versions and imports. Re-running it is safe. `uv pip check` reports one known problem, `decord was built for a different platform`, which the main venv has too.
+- Measured (2026-11-28): build 48 s with a warm cache; 6.5 GB, all hardlinks into the 6.6 GB uv cache on `/data`. The freeze equals the earlier reference venv (`u3`) line for line. The same seeded 150-step DexJoCo rollouts (`spot_traj.py`, water_plant and pick_bucket, DexJoCo's own 640x640 renderer) are bit-identical to DexJoCo's reference venv `~/proj/dexjoco/.venv`: qpos equal at all 150 steps, max pixel diff 0 on every camera. `torch.cuda.is_available()` is True, and one SVD-VAE encode of two 256x256 frames gives `(2, 4, 40, 40)` fp16 latents (320x320 target) with 492 MB peak CUDA memory.
+- Run with `MUJOCO_GL=egl CUDA_VISIBLE_DEVICES=<i> MUJOCO_EGL_DEVICE_ID=<i>`. `DexJoCoEnv` refuses to render when `MUJOCO_EGL_DEVICE_ID` is unset or not in `CUDA_VISIBLE_DEVICES`, because plain `mujoco.egl` would render on physical GPU 0. When testing a copy of the code, put it first on `PYTHONPATH`: the venv's editable openworld points at the checkout.
+
+## 12. `DexJoCoEnv` API (`openworld/sim/dexjoco_env.py`)
+```python
+from openworld.sim import make_env
+env = make_env("dexjoco", task="water_plant")      # DexJoCoEnv(**kwargs); importing openworld.sim imports neither dexjoco nor mujoco
+obs = env.reset(seed=0)
+obs, reward, done, info = env.step(env.neutral_action())
+```
+**Constructor.** `DexJoCoEnv(task="water_plant", camera_names=None, image_size=(256, 256), seed=None, regime="rand_obj", randomize_dynamics=False, action_mode="delta", shadows=True, offsamples=0, continue_after_failure=True, pos_scale=None, rot_scale=None, leash=(0.15, 0.6), workspace=None, contact_leash=(0.02, 0.2), **extra)`.
+- `task`: water_plant, hammer_nail, click_mouse, pick_bucket, pinch_tongs or fold_glasses. Bimanual tasks raise `NotImplementedError`.
+- `camera_names`: `None` gives the LeRobot set, `("front", "wrist")`, or `("ego_right", "wrist")` for click_mouse. Keys map to model cameras as front→front, wrist→handcam_rgb, ego_left→left, ego_right→right, and random_camera→front (the camera rand_full moves). `()` disables rendering, so no GPU is needed.
+- `seed` is the construction seed. DexJoCo seeds the global RNGs with it, and it also seeds the generator that draws a seed for every `reset()` called without one.
+- `regime`: `rand_obj` (object poses and table height) or `rand_full` (adds a random front camera, lights and table texture). `randomize_dynamics` turns on DexJoCo's object-dynamics randomisation.
+- `shadows` switches shadows **and** reflections, the two expensive render passes. `offsamples=0` (no MSAA) is set before the GL context is created, so a restored state re-renders bit-identical frames.
+- `continue_after_failure=True`: physics keeps running after DexJoCo's terminations (success, task failure, step limit), and `done` is always False. With False, `done` is DexJoCo's `terminated`. The single-arm `step()` bodies have no early return after `terminated` (read in all six). For water_plant this was run: with the trigger pulled outside the plant region, physics stepped on for 55 more steps. The bimanual hanoi env does freeze and auto-reset (section 1), which is one reason bimanual is not enabled.
+- `pos_scale`, `rot_scale`, `leash`, `contact_leash` and `workspace` apply to delta mode; see "Actions" and section 13. Only water_plant has a calibrated `workspace`; the other tasks get a generic box around home, which is not checked against their layouts (hammer_nail's hammer and nail lie mostly outside it), so the constructor warns. Pass `workspace=` before collecting them.
+- `**extra` is forwarded to DexJoCo's `get_environment` (for example `control_dt`; `control_freq` is read back from the env).
+- Attributes: `task`, `control_freq` (50.0), `camera_names`, `image_size`, `step_limit` (DexJoCo's episode length: 1000 or 1200), `language`, `object_bodies`.
+
+**Observations.** `obs = {"images", "state", "language"}`.
+- `images` is a lazy mapping. Reading a camera renders it (one `mujoco.Renderer` per env) and caches the frame. Each step, reset and `set_sim_state` gives the env a new state token; `snapshot()` stores the token and `restore()` reinstates it. A camera renders while the env is at the observation's state, so an observation stays readable after a probe that restored the snapshot of its state (or a no-op `restore(snapshot())`). Frames already read stay valid. Reading a camera for the first time while the env is at another state raises `RuntimeError`, because that frame would not match the rest of the observation. A camera that renders a single-valued frame 3 times in a row (all black from a failing EGL context) raises `RenderError`.
+- `copy.deepcopy(obs)` and `pickle` turn `images` into a plain dict of frames (rendering the cameras not read yet), so observations can go into a buffer or to another process. Copying an observation whose unread cameras belong to a state the env has left raises `RuntimeError`.
+- Frames are upright `(H, W, 3) uint8`. At 640x640 they are pixel-identical to DexJoCo's own renderer (max diff 0).
+- `state` holds float32 arrays: `eef_pos` (3, TCP = flange = attachment_site, world frame); `eef_quat` (4, xyzw; the hemisphere is chosen at reset so that the dot product with (1,0,0,0) is ≥ 0, then kept sign-continuous); `hand_qpos` (16, measured, actuator order [ff0-3, mf0-3, rf0-3, th0-3]); `target_pos` / `target_quat` (the commanded mocap pose, same sign rule); `hand_target` (16, commanded rad, clipped to ctrlrange).
+- Timing: the state comes from DexJoCo's sensors, which MuJoCo computes in the forward pass of the last physics substep; frames render the same kinematics. Both are therefore one 2 ms substep older than the integrated state `get_sim_state()` returns (measured on stored episodes: `set_sim_state(sim_states[t])` gives `eef_pos` within 0.5 mm median / 0.7 mm max and `hand_qpos` within 0.007 rad median / 0.04 rad max of the recorded `state_*[t]`).
+- DexJoCo's privileged state tail (initial object poses, table height) appears only in `episode_metadata()`.
+- `language` is the prompt from DexJoCo's `configs/rand_obj/<task>.yaml`.
+
+**Actions.**
+- `delta` mode: 22-D in [-1, 1], `layout={"right": (0, 6), "right_hand": (6, 22)}`, `kinds={"right": "arm_delta", "right_hand": "hand"}`.
+  - `right` = [dx, dy, dz, drx, dry, drz] in the world frame, scaled by `pos_scale` (m) and `rot_scale` (rad) per step. It is added to the **commanded** mocap target, with the rotation left-multiplied. The target is then pulled back to within `leash` of the measured TCP and clamped to the `workspace` box.
+  - **Contact leash.** While the robot touches a non-robot geom (task objects, table, plant, ...; the contacts of the current state), the target may lie at most `contact_leash[0]` (0.02 m) beyond the TCP along each contact normal, and at most `contact_leash[1]` (0.2 rad) from the TCP orientation. Motion along or away from the contact keeps the full leash. Without it, the 0.15 m leash pushed a blocked hand at 100-300 N and bent the Allegro fingers past their joint limits (section 13). `contact_leash=None` turns it off.
+  - `right_hand` maps linearly onto each actuator's ctrlrange: absolute targets, not deltas.
+- `native` mode: 23-D `[xyz, quat wxyz, hand 16 rad]`, DexJoCo's policy layout, with bounds ±inf and `kinds={"right": "abs_pose", "right_hand": "other"}`.
+- At reset (delta mode) the commanded orientation is set to the measured TCP orientation. DexJoCo's own reset does that only for water_plant; the other five tasks kept the XML quaternion, 0.005 rad off, so holding rotated the hand by 0.004 rad.
+- `neutral_action()` holds the arm where it is and keeps the commanded hand. In delta mode the arm part is the delta that moves the commanded target onto the measured TCP, clipped to [-1, 1] (at most `pos_scale` / `rot_scale` per step): a brake. From rest it is exactly zero. A zero delta is not a hold after a motion: the commanded target then leads the TCP by up to the leash, and the arm coasts on to it (measured 0.140 m and 0.32 rad, against 0.027 m and 0.040 rad with the brake). The hand part is the current hand target in action units (a hand value of 0 would mean mid-range, not hold). In native mode it is `[measured TCP xyz, quat wxyz, hand target]`.
+- `hand_to_action()` / `action_to_hand()` convert between radians and action units.
+
+**`step()` info.**
+- `success` is DexJoCo's `succeed`.
+- `failure` / `failure_reason`: among the single-arm tasks only water_plant has a failure, `"trigger_pulled_outside_plant"`. The step limit is not a failure: it is reported as `time_limit`.
+- `native_action` is the 23-D float64 action actually sent. `terminated` is DexJoCo's raw flag, plus DexJoCo's own info keys.
+- `hand_limit_excess`: how far (rad) the most violating measured hand joint (`hand_qpos`) lies outside its joint range, 0 inside.
+- `hand_object_contacts` counts the MuJoCo contacts after the step between robot geoms and movable task-object geoms; `hand_static_contacts` counts those between robot geoms and static scenery.
+  - Robot geoms belong to bodies whose root body is the root of `joint1`: the arm, the pedestal and the hand.
+  - Movable geoms belong to non-robot bodies that own a joint or sit below one.
+  - Static geoms are the other non-robot geoms except the world body's (the floor): table, plant, wooden board, open box, and mocap-driven bodies such as hammer_nail's nail (`env.static_bodies`; water_plant: plant, table).
+  - Per task (`env.object_bodies`):
+    - water_plant: the watering can (link_2 and its children);
+    - hammer_nail: hammer_body;
+    - click_mouse: the mouse (link_3, link_0-2) and the display (display_link_1, display_link_0), which has a free joint;
+    - pick_bucket: bucket, bucket_link_0 and boxed_food_0;
+    - pinch_tongs: link_1 and link_0;
+    - fold_glasses: glass, link_0 and link_1.
+
+**World-model conditioning.** `conditioning_spec()` returns `{"frame": "world", "arms": [{"name": "right", "pos": "eef_pos", "quat": "eef_quat", "gripper": "hand_qpos", "gripper_repr": "hand_joints"}]}`. Per frame the conditioning is `[eef_pos (3), rotation (3; axisangle_rel by default)]` plus the 16 hand joints, 22-D in total.
+
+**Hand synergies.** `hand_synergies()["right_hand"]` returns `names=["closure", "spread", "thumb"]`, `basis` (3, 16) and `open` (16), all in action units. The action is `open + basis.T @ c` for `c ∈ [-1, 1]^3`.
+- Each actuator belongs to one synergy, and |open| + |basis| ≤ 1 per actuator, so any `c` stays inside the joint limits without clipping.
+- `closure`: flexion j1-j3 of ff/mf/rf plus th2-th3. At -1 every flexion joint is at its lower limit (fully open). At +1 the fingers are at 1.25 rad and the thumb joints at 1.0 rad.
+- `spread`: +ff j0 and -rf j0 (±0.28 rad).
+- `thumb`: opposition th0 / th1 (±0.51 rad) around mid-range.
+- `open` is the origin `c = 0`, a relaxed open hand (finger flexion about 0.53 rad). The fully open hand is `open - basis[0]`.
+- Measured after settling for 40 steps in free space:
+
+| synergy value | mean fingertip-palm distance (m) | ff-rf tip distance (m) | thumb-ff tip distance (m) |
+|---|---|---|---|
+| closure -1 / 0 / +1 | 0.115 / 0.109 / 0.083 | | 0.212 / 0.142 / 0.073 |
+| spread -1 / 0 / +1 | | 0.067 / 0.101 / 0.135 | |
+| thumb -1 / 0 / +1 | | | thumb-mf tip distance 0.188 / 0.162 / 0.148 |
+
+**State handling.**
+- `snapshot()` / `restore(snap)` is exact. It copies, in place, every same-shape MjData array plus `time` (from `copy.copy(data)`), so the renderer keeps its MjData. It also saves the DexJoCo env's plain attributes (step counter, success counters, trigger latch, ...), its `RandomState`, the model arrays DexJoCo changes (cone colour, table height, object placement, dynamics, rand_full visuals, headlight), the backend's quaternion sign memory and episode bookkeeping, the contacts of the current state (MjData's contact list is not among the copied arrays, and the contact leash reads it) and the state token of the observation. `restore` returns the observation of snapshot time. Restoring across a `reset` also works. Tested for all six tasks, rand_obj and rand_full, with dynamics randomisation, within an episode, across a reset and with the hand pressed onto the table.
+- `get_sim_state()` / `set_sim_state(state, env_step=None)` use the flat `mjSTATE_INTEGRATION` vector plus `mj_forward`. The physics is approximate, as section 5 explains. DexJoCo's Python-side episode state is not in the vector: `set_sim_state` resets it to its values at this episode's `reset()` (success and pinch counters 0, water_plant's trigger latch released, hammer_nail's impact-velocity buffer empty), sets the step counter (DexJoCo's time limit) to `env_step` (default 0), and recomputes hammer_nail's nail depth from the loaded nail position. Load states of the current episode's scene only.
+- `reset(seed)` seeds `np.random` and `random`, then resets. Without a seed it draws one, and the seed used is recorded. DexJoCo's RNG is global, so run one env per process (the collector's spawned workers do). The scene is a function of the task, regime, dynamics flag and seed alone: with `randomize_dynamics` the dynamics arrays go back to their construction values before each reset, because pick_bucket multiplies the *current* bucket friction (it compounded over the episodes of a worker).
+
+**`episode_metadata()`** is JSON-serialisable. It holds: simulator, DexJoCo commit, mujoco/numpy versions, task, regime, dynamics flag, seed, control_dt / control_freq / physics_dt, `dataset_fps_label` 30, step limit, `continue_after_failure`, language, camera names and camera map, image size, shadows/reflections, offsamples, the action mode with its spec, scales, leash, contact leash, workspace and where it came from (`workspace_source`: task, generic or user), the object and static bodies, proprio keys, the privileged initial state per key (sizes from the arrays DexJoCo returns: hammer_nail, click_mouse and pinch_tongs declare `gripper_pose` as (1,)) plus the full initial state vector, any extra kwargs, the rand_full visuals (front camera pose, lights, headlight, table material) and, with `randomize_dynamics`, the dynamics arrays.
+- `resolved_settings(task, **kwargs)` (module function) returns the constructor arguments with every default filled in, `BACKEND_VERSION` and the DexJoCo commit, without building an env; the collector stores it in `meta/dataset_info.json`.
+
+**Tests.** Run `openworld/sim/tests/test_dexjoco_env.py` with the DexJoCo venv. It is skipped where dexjoco is not installed, and its rendering test is skipped without `MUJOCO_EGL_DEVICE_ID`. The rest runs on the CPU in about 5 s.
+
+## 13. Delta-mode calibration and measured behaviour (water_plant unless noted)
+**Scales**, from the 100 LeRobot water_plant demos: 27,745 rows, where one row is one 50 Hz env step, giving 27,645 within-episode step pairs.
+
+| quantity per env step | p50 | p90 | p99 | max |
+|---|---|---|---|---|
+| TCP displacement | 3.2 mm | 9.3 mm | 13.7 mm | 16.0 mm |
+| TCP rotation | 0.006 rad | 0.029 rad | 0.039 rad | 0.047 rad |
+| commanded-target displacement | 5.3 mm | 13.1 mm | 30.6 mm | 1.12 m (teleop jumps) |
+| commanded target minus measured TCP | 7.2 cm | 19.1 cm | 28.4 cm | 1.13 m |
+
+- `pos_scale` = 0.014 m and `rot_scale` = 0.04 rad, so `|a| = 1` is about the demo p99 per-step motion.
+- Over 10 steps (one 5 Hz world-model frame) the TCP moves p50 3.2 cm, p90 9.3 cm and p99 13.5 cm.
+
+**Leash.** The default is (0.15 m, 0.6 rad).
+- The opspace controller (kp 400, damping ratio 4, so kd 160) lags a moving target by kd/kp = 0.4 s, which is 20 steps. The leash therefore caps the TCP speed at about leash / 0.4 s.
+- Measured with a constant +x command at |a| = 1, without the box. The target moves 14.0 mm per step. The TCP accelerates at 0.48, 1.14, 1.77, 2.37 mm/step, ... and settles at:
+
+| leash (m) | steady TCP speed | share of demo steps at or below that speed |
+|---|---|---|
+| 0.05 | 2.42 mm/step | 38% |
+| 0.10 | 4.85 mm/step | 68% |
+| 0.15 | 7.28 mm/step | 84% |
+| 0.20 | 9.63 mm/step | 91% |
+| none | still accelerating at 10.8 mm/step after 20-40 steps | |
+
+- Rotation about z at |a| = 1 settles at 0.0098 rad/step with a 0.3 rad leash (69% of demo steps) and at 0.0195 rad/step with 0.6 rad (81%).
+- A 0.05 m leash would keep the explorer slower than the median demo step. The demos themselves commanded targets 7-28 cm ahead of the TCP.
+- The price of a longer leash is the push when the hand is blocked. Pushing the hand into the table with the box removed gave:
+  - leash 0.10: 405 N at the worst single contact, 757 N total;
+  - leash 0.15: 326 N single, 618 N total, 9.3 mm penetration;
+  - leash 0.20: 366 N single, 712 N total. Joint 2's torque saturates in all three.
+- Near the robot base, the elbow limit (joint 4 at -3.072) stops the TCP at z 1.06-1.10 before the hand reaches the table.
+
+**Contact leash.** The Allegro joints are soft-limited (MuJoCo `solref` 0.02 on very light links) and driven by weak servos (kp 2 N·m/rad). A blocked hand pushed by the 0.15 m leash bent fingers past their joint range: measured `hand_qpos` more than 0.05 rad outside it in 1.9% of the steps of the first official dataset, by up to 0.60 rad, and that went into the 22-D conditioning. The commanded hand never left the range. The contact leash limits the push while anything touches the robot (default (0.02 m, 0.2 rad)). Measured with the collection YAML's explorer, 40 water_plant episodes x 500 steps, seeds 0-39, no rendering (the same seeds and explorer as the collector; the default row equals the official dataset's numbers exactly):
+
+| contact leash | finger > 0.05 rad past its range (steps; episodes; max) | can contact (steps; episodes) | static contact steps | steps with total robot contact force > 50 / > 100 / > 200 N | max force | median force in contact |
+|---|---|---|---|---|---|---|
+| off | 1.90%; 19; 0.604 rad | 8.0%; 37 | 7.9% | 719 / 255 / 26 | 310 N | 21.6 N |
+| (0.05, 0.3) | 0.51%; 13; 0.198 | 6.4%; 37 | 6.0% | 291 / 87 / 8 | 264 N | 13.5 N |
+| (0.03, 0.3) | 0.37%; 7; 0.210 | 5.9%; 36 | 4.2% | 158 / 18 / 0 | 180 N | 10.2 N |
+| (0.02, none) | 0.23%; 6; 0.276 | 5.0%; 37 | 4.1% | 117 / 23 / 0 | 185 N | 9.4 N |
+| **(0.02, 0.2)** default | **0.11%; 4; 0.121** | **4.9%; 36** | **3.6%** | **93 / 10 / 0** | **173 N** | **8.0 N** |
+| (0.01, 0.2) | 0.025%; 3; 0.115 | 4.4%; 36 | 3.0% | 48 / 8 / 0 | 186 N | 6.9 N |
+
+- The price is fewer contact steps: the hand no longer presses into the can or table and lingers there. Nearly the same episodes still touch the can (36 vs 37 of 40). The TCP still reaches as low (z p01 1.06 vs 1.04).
+- `contact_leash=None` (or `contact_leash: null` in `env.kwargs`) restores the old behaviour.
+
+**Workspace.**
+- water_plant: x [-0.531, -0.135], y [-0.409, 0.117], z [1.000, 1.596]. This is the demo TCP range (x [-0.481, -0.185], y [-0.359, 0.067], z [1.011, 1.546]) plus 5 cm, except at the bottom.
+  - The table top is at z 0.920 + delta_h, with delta_h in [0, 0.05].
+  - At the home orientation the hand touches the table when the TCP is 0.067-0.074 m above it.
+  - With z_low 1.00 a target pressed into the highest table gave 11-45 N of total hand-table force (1.2-14 mm penetration). z_low 0.961, the full 5 cm margin, gave 181-234 N.
+- The other single-arm tasks use home (-0.443, 0, 1.517) + dx [-0.10, +0.35], dy [-0.30, +0.30], dz [-0.50, +0.05], i.e. x [-0.543, -0.093], y [-0.30, 0.30], z [1.017, 1.567]. Their table and home TCP are the same as water_plant's.
+- Pass `workspace=` to override the box.
+
+**Behaviour checks** (server, 2026-11-28).
+- **Hold.** 100 steps of `neutral_action()` from rest: TCP drift max 9.2e-6 m (1.2e-7 m at the end), orientation drift 0, target-TCP distance 1.2e-7 m.
+- **Brake.** After 30 steps at -y |a| = 1 the target leads the TCP by 0.143 m. Then 80 steps of `neutral_action()`: the TCP moves 0.027 m more and stops (a zero delta: 0.140 m). After 10 steps of +z rotation at |a| = 1: 0.040 rad more (zero delta: 0.316 rad).
+- **Workspace engages.** +x at |a| = 1 for 200 steps ends with the TCP at x -0.1355 (box edge -0.135).
+- **Snapshot/restore**, 20 random steps after 40 warm-up steps, and a contact case with 54 and 182 hand-object contacts during the 20 steps. Restored and original continuations are bit-identical in qpos, qvel, ctrl, mocap, sensordata, the flat state, obs state, reward/done/success/contacts, and both camera images (max pixel diff 0). Branch vs branch is identical too. `snapshot` takes 0.66-1.15 ms and `restore` 0.23-0.24 ms. For comparison, `set_sim_state` deviates by 1.7e-6 to 0.175 in qpos over 20 steps, depending on contact.
+- **Seeds.** The same seed gives the same scene, also in another env instance, and the same rollout. A different seed gives a different scene.
+- **water_plant failure.** Forcing the trigger joint up while away from the plant flags `failure` at that step with `trigger_pulled_outside_plant`. With `continue_after_failure=True`, physics time keeps advancing (60 steps, 1.2 s) and `done` stays False. With False, `done` is True at the failure step.
+- **Speed.** One process on a shared H200 (load average 42-64 on 224 cores), in steps/s including `get_sim_state()`, 2 cameras at 256x256:
+  - no rendering: 339;
+  - rendering every 10th step (5 Hz world-model frames): 158 with shadows, 201 without;
+  - rendering every step: 73 with shadows, 145 without.
+  - A render costs 5.2 ms per camera with shadows and 0.73 ms without.
+- **All tasks.** All 6 single-arm tasks construct, reset and step 20 random delta actions with both default cameras rendered. Their home TCP is (-0.4429, 0, 1.517), and holding in native mode drifts < 1e-4 m. Bimanual tasks raise `NotImplementedError`. In delta mode the commanded pose equals the measured one at reset on every task, and 60 neutral steps drift < 1e-4 m and < 1e-4 rad (before the reset fix the five non-water_plant tasks turned 0.004 rad). The tests (`test_every_task_snapshot_metadata_and_reset_pose`) cover this plus exact snapshot/restore and the per-key privileged state on all six tasks.
+
+## 14. How to collect and train (DexJoCo)
+Single-arm tasks, reset-based random exploration. Run everything from the checkout (`~/proj/open-world-explore`). Collection runs in the DexJoCo venv; norm stats, checking and training run in the main venv.
+
+**Where things live**
+- Code: this repo. DexJoCo source: `~/proj/dexjoco` (commit `8d23b0f`).
+- Venvs: DexJoCo `/data/yc/venvs/dexjoco` (section 11); main `~/proj/venv` (RoboCasa, training, checking).
+- Data: `data/dexjoco_wm/` is a symlink to `/data/yc/open-world-explore/data/dexjoco_wm`. It holds one directory per dataset, e.g. `dexjoco_water_plant_random/`, and the pooled `stat.json` for the 22-D datasets. RoboCasa's 7-D data and stats stay in `data/robocasa_wm/`, and the two are never mixed. `data/` is git-ignored.
+- Checkpoints: `train_wm` writes to `checkpoints/wm_libero/<tag>` under the checkout, on the nearly full home disk, so pass `--output_dir /data/yc/...`. A checkpoint is about 9 GB of weights plus 12.5 GB of optimizer state; `train_wm` refuses to start when they do not fit.
+
+**Steps**
+```bash
+cd ~/proj/open-world-explore
+export PATH="$HOME/.local/bin:$PATH"                     # uv, and the ffmpeg that mediapy needs
+# 0. one time: the DexJoCo venv (section 11) and the data symlink
+bash scripts/setup_dexjoco_venv.sh
+mkdir -p /data/yc/open-world-explore/data/dexjoco_wm
+ln -s /data/yc/open-world-explore/data/dexjoco_wm data/dexjoco_wm
+
+# pick ONE GPU; EGL must render on the same one. Keep OMP_NUM_THREADS=4: DexJoCo's physics depends on
+# numpy's BLAS thread count, so bit-exact replays of the data need the same value
+G=$(python3 scripts/gpu_pick.py 20)
+export CUDA_VISIBLE_DEVICES=$G MUJOCO_EGL_DEVICE_ID=$G MUJOCO_GL=egl OMP_NUM_THREADS=4 WANDB_MODE=disabled
+
+# 1. collect (40 water_plant episodes, 4 workers; appends to an existing dataset with the same settings)
+/data/yc/venvs/dexjoco/bin/python scripts/collect_sim_data.py --config configs/collection/dexjoco_random.yaml
+
+# 2. pooled normalisation stats for every 22-D dataset you will mix
+~/proj/venv/bin/python scripts/compute_libero_norm_stats.py --processed_root data/dexjoco_wm \
+    --suite dexjoco_water_plant_random --output data/dexjoco_wm/stat.json --quantile 0.001 --min_range 0.05
+
+# 3. check against the training config (+ VAE round trip of 2 episodes)
+~/proj/venv/bin/python scripts/check_wm_dataset.py --config configs/training/dexjoco_wm.py \
+    --decode --decode_episodes 2 --out_dir /data/yc/scratch_dexjoco/check
+
+# 4. train: only on an idle GPU (gpu_pick.py 90 10); the smoke config runs 200 steps, the full one 100k
+G=$(python3 scripts/gpu_pick.py 90 10); export CUDA_VISIBLE_DEVICES=$G
+~/proj/venv/bin/accelerate launch --num_processes 1 --mixed_precision fp16 \
+    -m openworld.training.world_model.train_wm --config configs/training/dexjoco_wm_smoke.py \
+    --output_dir /data/yc/scratch_dexjoco/train_smoke
+```
+
+**Collection config** (`configs/collection/dexjoco_random.yaml`)
+- `env.type: dexjoco` selects the backend (`env.simulator` is an older name for the same key). `env.kwargs` go to `DexJoCoEnv` (regime, action_mode, shadows, offsamples, leash, contact_leash, workspace, ...). Keys that only RoboCasa uses (`split`, `clutter_mode`) are rejected. RoboCasa YAMLs are unchanged, because the type defaults to robocasa.
+- Defaults for dexjoco: horizon 500 env steps (10 s at 50 Hz); `save.down_sample` 10 (50 Hz to 5 Hz WM frames, so 51 frames per episode); output root `data/dexjoco_wm`; `camera_names: null`, which resolves to the task's LeRobot set (`front`, `wrist`); `start.mode` reset only (anything else is an error).
+- Explorer: `random`, with OU arm noise pulled toward an anchor, hand synergies (closure / spread / thumb plus a per-joint residual), and a closure toggle between the levels -0.5 and 0.8 at `hand_switch_prob` 0.01 (about 4.8 toggles per episode). The anchor is the start TCP plus an offset drawn from `pos_anchor_box` every `pos_anchor_period` = 100 steps. The box `[[-0.05, -0.35, -0.48], [0.20, -0.05, -0.10]]` keeps the anchors over the can side of the table and away from the static plant. With the full-workspace box `[[-0.08, -0.40, -0.48], [0.30, 0.10, 0.0]]`, 40 episodes with the same seeds gave (measured before the contact leash existed, i.e. with it off; with the default contact leash the default box gives can contact in 4.9% of steps / 36 episodes and a finger past its limit in 0.11% of steps, section 13):
+
+| anchor box | can contact (steps / episodes) | hand or arm on the plant (steps; >50 N) | steps with a finger > 0.05 rad past its joint limit |
+|---|---|---|---|
+| full workspace | 3.8% / 24 of 40 | 4.8%; 2.7% (up to 550 N) | 2.9% (plant 332, table 132, can 111, self 11) |
+| `[[-0.08,-0.40,-0.48],[0.22,0.00,0.0]]` | 5.1% / 32 | 1.1%; 0.2% | 1.7% |
+| **default** `[[-0.05,-0.35,-0.48],[0.20,-0.05,-0.10]]` | **8.2% / 37** | **0.2%; 0.04%** | **1.9% (plant 9, table 237, can 137, self 6)** |
+
+- **Finger joints past their limits.** Without the contact leash the arm (opspace kp 400, leash 0.15 m) pushed a blocked hand into the table or the can at 100-300 N, and the soft-limited, weakly driven Allegro fingers gave way: measured `hand_qpos` exceeded the joint range by up to 0.60 rad (1.9% of steps) with the default box and up to 1.15 rad with the full-workspace box. With the default contact leash (section 13) a finger is more than 0.05 rad past its range in 22 of 20,000 steps (4 episodes, max 0.12 rad). The commanded `hand_target` always stays inside the range. Every episode records `hand_limit_excess` per step (traj.npz) and `hand_limit_excess_steps` / `_max` (annotation), so such frames can be filtered; the run log sums them up.
+- `save.check_blank_frames: true` (default, RoboCasa too): a single-valued frame (failed EGL render) raises `BlankFrameError`. A renderer failure (`BlankFrameError`, `RenderError`, `mujoco.FatalError`, EGL/GL errors) closes the env, rebuilds it in the worker and retries the episode once. Building the env (EGL context creation, also when the worker starts) is tried up to 3 times, 2 s apart, on a renderer error; if a rebuild still fails, that episode fails and the next one tries to build again. When a worker dies (e.g. SIGABRT in `mjr_readPixels`), its running episode is retried once and its unstarted ones re-run in a new worker. If every worker dies before finishing a single episode in two rounds in a row (a setup crash: driver, EGL init, imports), the remaining episodes fail with a "setup crash" error instead of being blamed one per round. Workers are always spawned processes, for RoboCasa too and also with `num_workers: 1` or a single episode left to retry, so a renderer crash cannot kill the collector (which holds the dataset lock). An error a worker raises after its episodes (e.g. in `explorer.close`) keeps the finished episodes, is listed under `worker_errors` in the run log and makes the run exit 1. Workers exit within about 0.5 s when the collector dies.
+- Explorers that probe with `snapshot`/`restore` (in `act` or `observe`) work with the lazy images: the collector reads the frames of each step right after `env.step`, before `explorer.observe`, and a restore brings an observation's images back.
+
+**What a DexJoCo episode contains** (in addition to the layout in ROBOCASA.md section 4)
+- Conditioning, 22-D per WM frame: `observation.state.cartesian_position` (T, 6) holds world-frame TCP xyz plus the axis-angle of `R_ref^-1 R`, with `R_ref` = 180° about x (DexJoCo's home orientation, so there are no 2π flips). `observation.state.gripper_position` (T, 16) holds the measured hand joints in rad. The annotation also records `gripper_repr: hand_joints`, `conditioning_layout` `[[right_pos, 3], [right_rot, 3], [right_hand, 16]]`, `conditioning_dim: 22`, `conditioning_spec` and `cartesian_frame: world`. Every raw state key is kept as `observation.state.raw_<key>`.
+- `extras/<id>/traj.npz` at 50 Hz: `actions` (500, 22) float64, the explorer's delta-mode actions; `native_actions` (500, 23) float64, what was sent after the leash, contact leash and workspace clamp; `hand_object_contacts` and `hand_static_contacts` (500,) after each step; `hand_limit_excess` (500,) rad; `failure` (500,); `state_*` (501, .); `sim_states` (501, mjSTATE_INTEGRATION); `wm_frame_env_steps` [0, 10, ..., 500].
+  - Replay: `reset(seed)` plus the stored `actions` in delta mode, or `native_actions` with `action_mode="native"`, reproduces every state bit for bit (all 40 episodes), **with the same BLAS thread count as the collection** (`OMP_NUM_THREADS=4` in the commands above; recorded per episode in `ep_meta.json` `blas_thread_env`). DexJoCo's controller inverts the full mass matrix with numpy every substep, and OpenBLAS results depend on the thread count: replaying with 1 or 2 threads made 11 of 40 episodes diverge after 66-489 steps (by up to 0.04 rad / 0.8 mm), rendering on or off made no difference. The first dataset stored `actions` as float32, RoboCasa's dtype; with 4 threads that rounding (about 3e-8) made 12 of 40 episodes diverge, 7 by more than 0.01 rad in `hand_qpos` (worst 1.33 rad, 12.6 mm TCP). RoboCasa keeps float32 so its datasets stay unchanged.
+  - `sim_states[t]` is the integrated state after step t, while `state_*[t]` and the frame come from the forward pass of the last substep, 2 ms earlier (section 12, "Observations"). Loading `sim_states[t]` gives an observation close to, not equal to, `state_*[t]`.
+  - With `continue_after_failure: false` an episode can end between WM frames: the last up to 9 env steps (which may hold the success or failure step) are in traj.npz but not in the WM frames. Compare `first_success_env_step` with `wm_frame_env_steps[-1]`. (No extra frame is appended: the world model assumes a fixed frame spacing.) The default config never ends early.
+- `extras/<id>/ep_meta.json`: `DexJoCoEnv.episode_metadata()` (seed, privileged initial object poses, table height, action spec and scales, leash, contact leash, versions). There is no `model.xml.gz`, because the scene is rebuilt from task + seed.
+- The annotation adds `hand_object_contact_steps`, `hand_static_contact_steps`, `hand_limit_excess_steps` / `hand_limit_excess_max`, and `git_dirty` / `git_diff_sha1`.
+- `meta/dataset_info.json` adds `env_type`, `env_kwargs`, `mujoco_version`, `env_resolved` (`DexJoCoEnv` settings with every backend default filled in, `BACKEND_VERSION` and the DexJoCo commit) and `explorer` (name, module, options). An append is refused when any of these differ, so also when a backend default or the explorer changed (`--force` overrides).
+- Provenance: `git_commit` alone is HEAD; the run log's `git_state` and the annotations' `git_dirty` / `git_diff_sha1` say whether uncommitted changes were in the tree (the collector warns). The current dataset was collected from an uncommitted tree; re-collect after committing for clean provenance (about a minute).
+
+**Training config** (`configs/training/dexjoco_wm.py`, smoke: `dexjoco_wm_smoke.py`): `dataset_root_path` / `dataset_meta_info_path` `data/dexjoco_wm`, `action_dim` 22, `num_cams` 2, `camera_names` (front, wrist), 320x320 latents, `down_sample` 1 (the collector already strided 10x), SVD init with a fresh action encoder (`ckpt_path` None), batch 2 x accumulation 2.
+- The loader raises a `ValueError` at construction when the data's `cartesian + gripper` dims, `action_dim` and the `stat.json` width disagree.
+- To warm-start from a 7-D checkpoint, set `ckpt_path` and optionally `ckpt_action_map=(0, 1, 2, 3, 4, 5) + (-1,) * 16`. The action encoder's first layer may differ in its input width: it keeps its fresh init (with a warning), or gets the mapped columns. Any other shape mismatch (another architecture, `num_cams`, ...) raises, unless its key prefix is listed in `ckpt_allow_shape_mismatch`. An optimizer state whose only mismatch is that layer is skipped with a warning; any other mismatch raises.
+- `train_wm` refuses to start when the planned checkpoints (`max_train_steps // checkpointing_steps` x weights + AdamW state) do not fit on `output_dir`'s disk (`checkpoint_disk_check`, default on). The full config's 20 checkpoints do not fit the home disk, so pass `--output_dir` under `/data`.
+
+**Reference run** (2026-11-28, one H200 shared with other jobs, DexJoCo commit `8d23b0f`, `BACKEND_VERSION` 2, default contact leash)
+- Collection: 40 episodes x 500 steps with 4 workers in 54 s (about 4.4 s per episode, latents included); 2,040 WM frames, 720 train / 80 val samples, 112 MB. No renderer failures or retries. Collecting twice gave bit-identical traj.npz arrays and annotations.
+- Exploration: can contact in 4.9% of env steps (975 / 20,000), 36 of 40 episodes; table / plant contact in 3.6% (725 steps, 27 episodes). A finger more than 0.05 rad past its joint range in 22 steps (4 episodes, max 0.121 rad). TCP range x [-0.532, -0.154], y [-0.404, 0.086], z [1.029, 1.544] (p01-p99: x [-0.514, -0.177], y [-0.380, 0.022], z [1.060, 1.511]); 23% of steps have TCP z < 1.15 (the can is at z about 0.98). Every episode moves the mean finger flexion through at least 1.0 rad (median 1.4); 4.8 closure toggles per episode. No task successes and no trigger failures.
+- `check_wm_dataset.py`: ok, no problems. 0 rotation jumps > 1 rad (max step 0.25 rad). VAE round trip PSNR front 29.5 / 29.4 dB, wrist 31.0 / 31.4 dB. Loader action std 0.17-0.61 per dim, saturation <= 1% per dim except the thumb dims 18-19 (th0, th1), which the checker warns about (22-25% of loader samples at the bound). That is the reset pose: every episode starts with th0 at its lower joint limit (0.263 rad) and th1 at 0.0, and with the contact leash nothing pushes the thumb below those any more, so the 0.1% quantile equals them; frame 0, which the loader also uses to pad the history of early samples, sits exactly at -1 (nothing is clipped). Harmless.
+- Training smoke (`dexjoco_wm_smoke.py`, batch 2, no accumulation): 0.48 s/step, 128 s for 200 steps including model load and the step-5 validation video; mean loss 0.255 over steps 1-100 and 0.245 over steps 101-200 (earlier run on the first dataset: peak 68.1 GB allocated, 73.8 GB in nvidia-smi). The full config's checkpoints would need 430 GB (21.5 GB each), so `train_wm` refuses the default output_dir on the home disk.

@@ -1,0 +1,86 @@
+# Random exploration with a Franka + 16-DoF Allegro hand in DexJoCo (single-arm
+# tasks), written in the world-model training format: per WM frame 2 camera
+# latents and 22-D conditioning (TCP xyz + axis-angle, world frame, + 16 hand joints).
+# Runs in the DexJoCo venv (mujoco 3.4.0 + torch); see docs/DEXJOCO.md.
+#
+#   export MUJOCO_GL=egl CUDA_VISIBLE_DEVICES=<gpu> MUJOCO_EGL_DEVICE_ID=<gpu> OMP_NUM_THREADS=4
+#   /data/yc/venvs/dexjoco/bin/python scripts/collect_sim_data.py --config configs/collection/dexjoco_random.yaml
+#
+# Output: <save.output_root>/<save.dataset_name>/{annotation,latent_videos,raw_videos,extras,meta}
+
+env:
+  type: dexjoco
+  task: water_plant            # single-arm DexJoCo task (bimanual tasks are not supported yet)
+  camera_names: null           # null => task default: [front, wrist] (click_mouse: [ego_right, wrist])
+  image_size: [256, 256]       # render size of the backend's own renderer
+  horizon: 500                 # env steps at 50 Hz (10 s of sim time)
+  settle_steps: 0
+  kwargs:                      # DexJoCoEnv arguments
+    regime: rand_obj           # rand_obj (object poses + table height) | rand_full (+ camera / lights / materials)
+    randomize_dynamics: false
+    action_mode: delta         # delta (explorers) | native (absolute 23-D; the random explorer refuses it)
+    shadows: true
+    offsamples: 0              # no MSAA: frames repeat exactly under snapshot/restore
+    continue_after_failure: true   # keep exploring after DexJoCo's success / failure terminations
+    pos_scale: null            # m per step at |a| = 1 (null = backend default)
+    rot_scale: null            # rad per step at |a| = 1 (null = backend default)
+    # leash: [0.15, 0.6]       # max commanded-vs-measured TCP distance (m) / angle (rad); unset = backend default
+    # contact_leash: [0.02, 0.2]  # while touching something: max push (m) along the contact normals / angle (rad);
+    #                          # unset = backend default; null = off (pushes at 100-300 N bend fingers past their limits)
+    workspace: null            # [[x, y, z]_low, [x, y, z]_high] world-frame box for the target; null = task default
+
+explorer:
+  name: random
+  module: null
+  kwargs:
+    noise: ou
+    scale: 1.0
+    ou_theta: 0.15
+    ou_sigma: 0.35
+    pos_gain: 5.0              # pull toward the anchor below (action units per m; ~7 cm typical excursion)
+    rot_gain: 2.0              # pull toward the start orientation (hand pointing down)
+    # Re-drawn every 100 steps (2 s): an offset from the start TCP, so the hand
+    # also goes down to the watering can (~0.5 m below and on the -y side of the
+    # home pose) instead of hovering at home. Relative to the home TCP
+    # (-0.443, 0, 1.517) this is x [-0.493, -0.243], y [-0.35, -0.05],
+    # z [1.037, 1.417]: inside the water_plant workspace but away from its
+    # +x/+y corner, where the static plant stands (x -0.10..-0.05, y 0.15..0.20).
+    # The full-workspace box [[-0.08, -0.40, -0.48], [0.30, 0.10, 0.0]] pressed
+    # the hand / wrist into the plant in 4.8% of steps (up to 550 N), bending
+    # fingers past their joint limits, and touched the can in only 3.8% of
+    # steps; this box: plant 0.2%, can contact 8.2% (40 episodes each, before
+    # the backend's contact leash; with it 4.9%: docs/DEXJOCO.md section 14).
+    # The backend clamps the target to its workspace.
+    pos_anchor_box: [[-0.05, -0.35, -0.48], [0.20, -0.05, -0.10]]
+    pos_anchor_period: 100
+    hand_mode: synergy         # synergy (closure / spread / thumb + per-joint residual) | joint | hold
+    hand_switch_prob: 0.01     # per-step closure toggle (~every 2 s at 50 Hz)
+    hand_closure_levels: [-0.5, 0.8]   # closure synergy means: open (flat-ish) / closed (curled)
+    synergy_sigma: 0.2
+    residual_sigma: 0.05
+
+start:
+  mode: reset                  # DexJoCo: reset only (demo starts are not implemented yet)
+
+collection:
+  num_episodes: 40
+  seed: 0
+  num_workers: 4               # one process each (own EGL context + SVD VAE on the GPU)
+  stop_on_success: false
+
+save:
+  output_root: data/dexjoco_wm # symlink to /data/yc/open-world-explore/data/dexjoco_wm on the server
+  dataset_name: dexjoco_water_plant_random
+  down_sample: 10              # 50 Hz env -> 5 Hz world model (0.2 s per frame, as RoboCasa 20 Hz / 4)
+  val_fraction: 0.1
+  write_raw: true
+  encode_latents: true
+  svd_path: external/stable-video-diffusion-img2vid
+  latent_size: [320, 320]      # must match height/width in configs/training/dexjoco_wm.py
+  device: cuda
+  rotation_repr: axisangle_rel # 22-D: no 2pi flips at the 180-deg home orientation
+  save_sim_states: true
+  save_model_xml: false        # the scene is rebuilt from the task + seed (episode_metadata)
+  num_history: 6
+  num_frames: 5
+  check_blank_frames: true     # a single-valued frame (EGL failure) -> rebuild the env, retry the episode once

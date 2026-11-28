@@ -44,4 +44,5 @@ sbatch bash_scripts/eval_wm.sbatch --wm ar
 | [TRAIN_POLICY.md](TRAIN_POLICY.md) | Training / loading policy checkpoints |
 | [LIBERO.md](LIBERO.md) | LIBERO benchmark specifics |
 | [ROBOCASA.md](ROBOCASA.md) | RoboCasa sim env, exploration interface, data collection / demo conversion for WM training |
+| [DEXJOCO.md](DEXJOCO.md) | DexJoCo sim env (Franka + 16-DoF Allegro hand, single-arm tasks): own venv, random-exploration data collection, 22-D WM training (section 14: how to collect and train) |
 | [world_model_training/](world_model_training/) | AR world-model training (self-forcing, etc.) |

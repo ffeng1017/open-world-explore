@@ -102,6 +102,7 @@ class LiberoLatentDataset(Dataset):
                 [os.path.join(dataset_root, dataset_name) for _ in samples]
             )
             self.norm_all.append(_load_stat(meta_root, dataset_name))
+            self._check_dims(os.path.join(dataset_root, dataset_name), samples[0], self.norm_all[-1][0])
             kept_prob.append(p)
             print(f"[LiberoLatentDataset {mode}] {dataset_name}: {len(samples)} samples")
 
@@ -113,6 +114,24 @@ class LiberoLatentDataset(Dataset):
 
     def __len__(self) -> int:
         return self.max_id
+
+    def _dim_error(self, where: str, cart_dim: int, grip_dim: int, stat_dim: int) -> ValueError:
+        return ValueError(
+            f"{where}: conditioning has {cart_dim + grip_dim} dims (cartesian {cart_dim} + gripper {grip_dim}), "
+            f"config action_dim={self.args.action_dim}, stat.json has {stat_dim}; they must all agree "
+            f"(e.g. 7 for one arm + parallel gripper, 22 for one arm + 16-joint hand)"
+        )
+
+    def _check_dims(self, dataset_dir: str, sample: dict[str, Any], state_p01: np.ndarray) -> None:
+        """Fail at construction (not deep in the model) when the data, config and stats disagree."""
+        ann_file = os.path.join(dataset_dir, self.args.annotation_name, self.mode, f"{sample['episode_id']}.json")
+        with open(ann_file) as f:
+            label = json.load(f)
+        cart = np.asarray(label["observation.state.cartesian_position"][:1], dtype=np.float32)
+        grip = np.asarray(label["observation.state.gripper_position"][:1], dtype=np.float32).reshape(1, -1)
+        cart_dim, grip_dim = cart.shape[-1], grip.shape[-1]
+        if cart_dim + grip_dim != self.args.action_dim or state_p01.shape[-1] != cart_dim + grip_dim:
+            raise self._dim_error(ann_file, cart_dim, grip_dim, state_p01.shape[-1])
 
     # ------------------------------------------------------------------
     # IO helpers
@@ -220,6 +239,8 @@ class LiberoLatentDataset(Dataset):
         if grip.ndim == 1:
             grip = grip[:, None]
         action = np.concatenate([cart, grip], axis=-1)
+        if action.shape[-1] != self.args.action_dim or state_p01.shape[-1] != action.shape[-1]:
+            raise self._dim_error(ann_file, cart.shape[-1], grip.shape[-1], state_p01.shape[-1])
         action = self.normalize_bound(action, state_p01, state_p99)
 
         return {

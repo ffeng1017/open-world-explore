@@ -8,6 +8,13 @@ Example:
         --processed_root data/libero_processed \\
         --suite libero_10 \\
         --output dataset_meta_info/libero/stat.json
+
+Simulator datasets (``scripts/collect_sim_data.py``) work the same way; the
+stats have one entry per conditioning dim (7 for RoboCasa, 22 for single-arm
+DexJoCo: pos 3 + rot 3 + 16 hand joints)::
+
+    python scripts/compute_libero_norm_stats.py --processed_root data/dexjoco_wm \\
+        --suite dexjoco_water_plant_random --output data/dexjoco_wm/stat.json --quantile 0.001 --min_range 0.05
 """
 
 from __future__ import annotations
@@ -59,6 +66,14 @@ def main() -> None:
              "setting). Pooled datasets with different spreads need a smaller q (e.g. 0.001) or "
              "the wider ones get clipped.",
     )
+    ap.add_argument(
+        "--min_range",
+        type=float,
+        default=0.0,
+        help="Floor on the per-dim range p99 - p01, widened symmetrically about its middle (e.g. 0.05 rad "
+             "for dexterous-hand joints, so a joint that barely moves is not normalised into full-scale "
+             "noise). Applies to every dim; 0 (default) = off.",
+    )
     args = ap.parse_args()
 
     pooled = []
@@ -69,14 +84,29 @@ def main() -> None:
             print(f"[skip] {e}")
     if not pooled:
         raise SystemExit("No LIBERO data found.")
+    dims = sorted({p.shape[1] for p in pooled})
+    if len(dims) > 1:
+        raise SystemExit(f"suites have different conditioning dims {dims}; pool only datasets of one layout")
     data = np.concatenate(pooled, axis=0)
     if not 0.0 <= args.quantile < 0.5:
         raise SystemExit("--quantile must be in [0, 0.5)")
-    p01 = np.quantile(data, args.quantile, axis=0).tolist()
-    p99 = np.quantile(data, 1.0 - args.quantile, axis=0).tolist()
+    if args.min_range < 0:
+        raise SystemExit("--min_range must be >= 0")
+    p01 = np.quantile(data, args.quantile, axis=0)
+    p99 = np.quantile(data, 1.0 - args.quantile, axis=0)
+    out = {"state_01": p01.tolist(), "state_99": p99.tolist(), "quantile": args.quantile}
+    if args.min_range > 0:
+        narrow = (p99 - p01) < args.min_range
+        mid = (p99 + p01) / 2
+        p01 = np.where(narrow, mid - args.min_range / 2, p01)
+        p99 = np.where(narrow, mid + args.min_range / 2, p99)
+        out = {"state_01": p01.tolist(), "state_99": p99.tolist(), "quantile": args.quantile,
+               "min_range": args.min_range, "widened_dims": np.flatnonzero(narrow).tolist()}
+        print(f"widened {int(narrow.sum())} dims to range {args.min_range}: {np.flatnonzero(narrow).tolist()}")
+    p01, p99 = out["state_01"], out["state_99"]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with open(args.output, "w") as f:
-        json.dump({"state_01": p01, "state_99": p99, "quantile": args.quantile}, f, indent=2)
+        json.dump(out, f, indent=2)
     clipped = ((data < np.asarray(p01)) | (data > np.asarray(p99))).mean(axis=0)
     print(f"wrote {args.output} from {len(data)} timesteps across {len(pooled)} suite(s); "
           f"fraction outside bounds per dim: {np.round(clipped, 4).tolist()}")

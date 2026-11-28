@@ -187,6 +187,159 @@ def validate_video_generation(
 
 
 # ---------------------------------------------------------------------------
+# Checkpoint / optimizer loading that tolerates a different action_dim
+# ---------------------------------------------------------------------------
+
+#: first Linear of the action encoder: the only weight whose shape depends on action_dim
+ACTION_IN_KEY = "action_encoder.action_encode.0.weight"
+
+
+def _action_dim_change(key: str, old: tuple, new: tuple) -> bool:
+    """True if ``key`` is the action encoder's input layer and only its input width (action_dim) differs."""
+    return key.endswith(ACTION_IN_KEY) and len(old) == 2 and len(new) == 2 and old[0] == new[0]
+
+
+def _allowed(key: str, prefixes) -> bool:
+    return any(key.startswith(p) or key.startswith(f"module.{p}") for p in (prefixes or ()))
+
+
+def load_pretrained(model: torch.nn.Module, state_dict: dict, action_map=None, logger=None,
+                    allow_mismatch: tuple[str, ...] = ()) -> dict:
+    """``load_state_dict(strict=False)`` that tolerates a different ``action_dim``, and nothing else.
+
+    ``strict=False`` only tolerates missing / unexpected keys; a checkpoint
+    trained with another ``action_dim`` (Ctrl-World / DROID / RoboCasa: 7)
+    raises ``size mismatch`` on :data:`ACTION_IN_KEY` in a 22-D model. Here
+    that one tensor keeps the model's fresh init (with a warning) when only
+    its input width differs, or, with ``action_map``, gets checkpoint
+    columns: ``action_map[j]`` is the checkpoint column copied into new input
+    column ``j`` (-1 = zero, so that input starts with no effect and is
+    learned). The other action-encoder layers have the same shape and load.
+
+    Any other shape mismatch (a checkpoint of another architecture, num_cams,
+    in_channels, ...) raises ``ValueError``, unless its key starts with one of
+    ``allow_mismatch`` (config ``ckpt_allow_shape_mismatch``): those keep the
+    fresh init deliberately, with a warning.
+    """
+    own = model.state_dict()
+    skipped: dict[str, tuple] = {}
+    bad: dict[str, tuple] = {}
+    sd = {}
+    for k, v in state_dict.items():
+        if k in own and tuple(v.shape) != tuple(own[k].shape):
+            shapes = (tuple(v.shape), tuple(own[k].shape))
+            if _action_dim_change(k, *shapes) or _allowed(k, allow_mismatch):
+                skipped[k] = shapes
+            else:
+                bad[k] = shapes
+            continue
+        sd[k] = v
+    if bad:
+        raise ValueError(
+            f"checkpoint does not fit this model: {len(bad)} tensor(s) differ in shape: "
+            + ", ".join(f"{k} {a} -> {b}" for k, (a, b) in list(bad.items())[:10])
+            + ". Only the action encoder's input layer may differ (another action_dim). If the fresh init of "
+              "these tensors is intended, list their key prefixes in ckpt_allow_shape_mismatch."
+        )
+    if action_map is not None:
+        if ACTION_IN_KEY not in skipped:
+            raise ValueError(f"ckpt_action_map is set but {ACTION_IN_KEY} has the same shape in the checkpoint "
+                             "and the model (or is missing); remove ckpt_action_map")
+        old = state_dict[ACTION_IN_KEY]
+        new = torch.zeros_like(own[ACTION_IN_KEY])
+        if len(action_map) != new.shape[1]:
+            raise ValueError(f"ckpt_action_map has {len(action_map)} entries, the model's action_dim is {new.shape[1]}")
+        if old.shape[0] != new.shape[0] or max(action_map) >= old.shape[1]:
+            raise ValueError(f"ckpt_action_map {tuple(action_map)} does not fit checkpoint {ACTION_IN_KEY} "
+                             f"{tuple(old.shape)} -> model {tuple(new.shape)}")
+        for j, src in enumerate(action_map):
+            if int(src) >= 0:
+                new[:, j] = old[:, int(src)].to(new.dtype)
+        sd[ACTION_IN_KEY] = new
+        skipped[ACTION_IN_KEY] = skipped[ACTION_IN_KEY] + (f"columns copied by ckpt_action_map {tuple(action_map)}",)
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    info = {"skipped_shape_mismatch": skipped, "missing": len(missing), "unexpected": len(unexpected),
+            "missing_example": list(missing)[:5], "unexpected_example": list(unexpected)[:5]}
+    if skipped:
+        msg = (f"checkpoint tensors with a different shape keep the fresh init: "
+               + ", ".join(f"{k} {v[0]} -> {v[1]}" + (f" ({v[2]})" if len(v) > 2 else "") for k, v in skipped.items()))
+        print(f"[load_pretrained] WARNING {msg}")
+        if logger is not None:
+            logger.warning(msg)
+    print(f"[load_pretrained] missing {len(missing)} keys, unexpected {len(unexpected)} keys")
+    return info
+
+
+def optimizer_state_mismatch(optimizer, opt_state: dict, param_names=None, allow_mismatch=()) -> str | None:
+    """Check a saved optimizer state against ``optimizer``.
+
+    Returns None when it fits. Returns the reason (a string) when it does not
+    fit only because of the action encoder's input layer (another
+    ``action_dim``, see :func:`load_pretrained`) or parameters listed in
+    ``allow_mismatch``: the caller then starts with fresh optimizer state.
+    Raises ``ValueError`` for anything else (another parameter count or other
+    shapes: a state from a different model). ``param_names`` are the names of
+    ``optimizer``'s parameters in order (``model.named_parameters()`` of the
+    model the optimizer was built from); without them every shape mismatch
+    raises.
+    """
+    params = [p for g in optimizer.param_groups for p in g["params"]]
+    saved = [i for g in opt_state.get("param_groups", []) for i in g["params"]]
+    if len(saved) != len(params):
+        raise ValueError(f"optimizer state does not fit this model: {len(saved)} parameters in the saved state, "
+                         f"{len(params)} in the model")
+    names = list(param_names) if param_names is not None else [None] * len(params)
+    tolerated, bad = [], []
+    for i, (p, sid) in enumerate(zip(params, saved)):
+        for k, v in (opt_state.get("state", {}).get(sid) or {}).items():
+            if torch.is_tensor(v) and v.dim() > 0 and tuple(v.shape) != tuple(p.shape):
+                why = f"state {k!r} of parameter {names[i] or sid} has shape {tuple(v.shape)}, the parameter {tuple(p.shape)}"
+                ok = names[i] is not None and (_action_dim_change(names[i], tuple(v.shape), tuple(p.shape))
+                                               or _allowed(names[i], allow_mismatch))
+                (tolerated if ok else bad).append(why)
+    if bad:
+        raise ValueError("optimizer state does not fit this model: " + "; ".join(bad[:5]))
+    return "; ".join(tolerated) if tolerated else None
+
+
+def checkpoint_disk_need(model: torch.nn.Module, args) -> int:
+    """Bytes the run's checkpoints will take: weights + AdamW state (2 fp32 tensors per trainable parameter)."""
+    n_ckpt = int(args.max_train_steps) // max(1, int(args.checkpointing_steps))
+    weights = sum(t.numel() * t.element_size() for t in model.state_dict().values())
+    adam = sum(2 * 4 * p.numel() for p in model.parameters() if p.requires_grad)
+    return n_ckpt * (weights + adam)
+
+
+def check_checkpoint_disk(model: torch.nn.Module, args, free_bytes=None) -> None:
+    """Refuse to start a run whose checkpoints do not fit on ``args.output_dir``'s filesystem.
+
+    A 100k-step run writes ~20 checkpoints of ~9 GB weights + optimizer state;
+    left at the default ``checkpoints/wm_libero/<tag>`` under the checkout it
+    fills a shared home disk part-way through. ``checkpoint_disk_check=False``
+    in the config skips this.
+    """
+    if not getattr(args, "checkpoint_disk_check", True):
+        return
+    need = checkpoint_disk_need(model, args)
+    if need == 0:
+        return
+    if free_bytes is None:
+        import shutil
+
+        p = Path(args.output_dir).resolve()
+        while not p.exists():
+            p = p.parent
+        free_bytes = shutil.disk_usage(p).free
+    if need > 0.9 * free_bytes:
+        raise RuntimeError(
+            f"the {int(args.max_train_steps) // max(1, int(args.checkpointing_steps))} checkpoints of this run need "
+            f"about {need / 1e9:.0f} GB, but {args.output_dir!r} has {free_bytes / 1e9:.0f} GB free. Pass "
+            "--output_dir on a larger disk (e.g. under /data), raise checkpointing_steps, or set "
+            "checkpoint_disk_check=False in the config."
+        )
+
+
+# ---------------------------------------------------------------------------
 # Main training loop -- direct port of Fast-Control-World/scripts/train_fast_wm.py:main
 # ---------------------------------------------------------------------------
 
@@ -214,11 +367,15 @@ def main(args: LiberoWMArgs) -> None:
             state_dict = torch.load(args.ckpt_path, map_location="cpu", mmap=True)
         except TypeError:
             state_dict = torch.load(args.ckpt_path, map_location="cpu")
-        model.load_state_dict(state_dict, strict=False)
+        load_pretrained(model, state_dict, getattr(args, "ckpt_action_map", None), logger,
+                        allow_mismatch=tuple(getattr(args, "ckpt_allow_shape_mismatch", ()) or ()))
         del state_dict
         import gc; gc.collect()
+    if accelerator.is_main_process:
+        check_checkpoint_disk(model, args)
     model.to(accelerator.device)
     model.train()
+    param_names = [n for n, _ in model.named_parameters()]  # optimizer order, before accelerate wraps the model
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
 
     if accelerator.is_main_process:
@@ -263,13 +420,21 @@ def main(args: LiberoWMArgs) -> None:
         if os.path.isfile(args.optimizer_state_path):
             logger.info(f"Loading optimizer state from {args.optimizer_state_path}")
             opt_state = torch.load(args.optimizer_state_path, map_location="cpu")
-            optimizer.load_state_dict(opt_state)
-            # State is loaded onto CPU; AdamW.step() requires state tensors to
-            # match the parameter device or we hit a runtime device-mismatch.
-            for param_state in optimizer.state.values():
-                for k, v in param_state.items():
-                    if isinstance(v, torch.Tensor):
-                        param_state[k] = v.to(accelerator.device)
+            # raises for a state from another model; a string = only the action input layer differs
+            why = optimizer_state_mismatch(optimizer, opt_state, param_names,
+                                           tuple(getattr(args, "ckpt_allow_shape_mismatch", ()) or ()))
+            if why is not None:
+                # e.g. a 7-D run's state for a 22-D action encoder: AdamW would fail at step()
+                logger.warning(f"optimizer state {args.optimizer_state_path} does not fit this model's action "
+                               f"input layer ({why}); starting with fresh optimizer state.")
+            else:
+                optimizer.load_state_dict(opt_state)
+                # State is loaded onto CPU; AdamW.step() requires state tensors to
+                # match the parameter device or we hit a runtime device-mismatch.
+                for param_state in optimizer.state.values():
+                    for k, v in param_state.items():
+                        if isinstance(v, torch.Tensor):
+                            param_state[k] = v.to(accelerator.device)
             del opt_state
             import gc; gc.collect()
         else:

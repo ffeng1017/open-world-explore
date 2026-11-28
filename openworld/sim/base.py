@@ -32,6 +32,31 @@ from typing import Any
 import numpy as np
 
 
+#: what an action part means; explorers dispatch on this, not on part names
+#:   arm_delta -- end-effector pose delta in [-1, 1] (3 position + 3 rotation)
+#:   gripper   -- parallel-jaw command in [-1, 1] (-1 open, +1 close)
+#:   hand      -- dexterous-hand joint targets in [-1, 1], mapped linearly to
+#:                each actuator's control range (one value per actuator)
+#:   abs_pose  -- absolute pose target (not for random explorers)
+#:   base / torso / mode -- mobile-base parts (RoboCasa PandaOmron)
+PART_KINDS = ("arm_delta", "gripper", "hand", "abs_pose", "base", "torso", "mode", "other")
+
+
+def default_part_kind(name: str) -> str:
+    """Kind implied by a part name (the RoboCasa names predate explicit kinds)."""
+    if name in ("right", "left"):
+        return "arm_delta"
+    if name.endswith("_gripper"):
+        return "gripper"
+    if name.endswith("_hand"):
+        return "hand"
+    if name == "base_mode":
+        return "mode"
+    if name in ("base", "torso"):
+        return name
+    return "other"
+
+
 @dataclass(frozen=True)
 class ActionSpec:
     """Shape, bounds and named slices of a backend's action vector."""
@@ -41,10 +66,26 @@ class ActionSpec:
     high: np.ndarray
     # name -> (start, end) slice into the flat action vector
     layout: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # name -> one of PART_KINDS; parts not listed use default_part_kind(name)
+    kinds: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self):
+        for name, kind in self.kinds.items():
+            if name not in self.layout:
+                raise ValueError(f"kinds names unknown part {name!r}")
+            if kind not in PART_KINDS:
+                raise ValueError(f"unknown part kind {kind!r} for {name!r}; expected one of {PART_KINDS}")
 
     def slice(self, name: str) -> slice:
         start, end = self.layout[name]
         return slice(start, end)
+
+    def kind(self, name: str) -> str:
+        return self.kinds.get(name) or default_part_kind(name)
+
+    def parts_of_kind(self, kind: str) -> list[str]:
+        """Part names of one kind, in layout order."""
+        return [n for n in self.layout if self.kind(n) == kind]
 
     def zeros(self) -> np.ndarray:
         return np.zeros(self.dim, dtype=np.float64)
@@ -53,12 +94,17 @@ class ActionSpec:
         return np.clip(action, self.low, self.high)
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        out = {
             "dim": int(self.dim),
             "low": np.asarray(self.low).tolist(),
             "high": np.asarray(self.high).tolist(),
             "layout": {k: [int(a), int(b)] for k, (a, b) in self.layout.items()},
         }
+        # only written when set, so specs without kinds (RoboCasa) keep their
+        # old JSON and existing datasets' dataset_info.json still matches
+        if self.kinds:
+            out["kinds"] = dict(self.kinds)
+        return out
 
 
 class SimEnv(abc.ABC):
@@ -119,6 +165,37 @@ class SimEnv(abc.ABC):
     def neutral_action(self) -> np.ndarray:
         """An action that holds the robot still. Backends override this when zero is not neutral."""
         return self.action_spec.zeros()
+
+    def conditioning_spec(self) -> dict[str, Any]:
+        """Which ``obs["state"]`` keys make up the world-model conditioning.
+
+        ``arms`` is ordered (right first). Per arm the conditioning is
+        ``[pos(3), rotation(quat)]`` in ``cartesian`` and the gripper feature in
+        ``gripper``: ``"opening"`` turns the two finger joints into one opening
+        value, ``"hand_joints"`` keeps every measured hand joint. ``frame`` says
+        which frame ``pos``/``quat`` are expressed in. The default is the
+        RoboCasa layout (one arm, parallel gripper, base frame).
+        """
+        return {
+            "frame": "base",
+            "arms": [
+                {"name": "right", "pos": "eef_pos", "quat": "eef_quat", "gripper": "gripper_qpos", "gripper_repr": "opening"}
+            ],
+        }
+
+    def hand_synergies(self) -> dict[str, dict[str, Any]]:
+        """Optional low-dimensional hand motion bases for explorers.
+
+        Returns ``{hand_part: {"names": [...], "basis": (k, n) array, "open": (n,) array}}``
+        in action units ([-1, 1] per actuator, same order as the part's slice):
+        ``open`` is the synergy origin (``c = 0``, an open or relaxed hand) and
+        ``open + basis.T @ c`` with ``c in [-1, 1]^k`` moves along the
+        synergies (e.g. closure, spread, thumb opposition). The random
+        explorer toggles the ``"closure"`` coefficient (index 0 if no name
+        matches) between an open and a closed level. Backends without
+        dexterous hands return ``{}``.
+        """
+        return {}
 
     def close(self) -> None:  # pragma: no cover - default no-op
         pass

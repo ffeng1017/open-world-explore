@@ -25,9 +25,19 @@ package.
 
 Counterfactual probing (e.g. trying several actions from the same state to
 measure their influence) must use ``snap = env.snapshot()`` ...
-``env.restore(snap)``, and must restore before returning from ``act`` so the
-recorded trajectory continues from the real state. ``env.get_sim_state()`` /
-``env.set_sim_state()`` only load dataset states and are not exact.
+``env.restore(snap)``, and must restore before returning from ``act`` (or
+``observe``) so the recorded trajectory continues from the real state.
+``env.get_sim_state()`` / ``env.set_sim_state()`` only load dataset states and
+are not exact. ``env.neutral_action()`` is the "do nothing" baseline: it holds
+the arm where it is (on DexJoCo it brakes a moving arm) and keeps the hand.
+
+Observation images may be rendered lazily (DexJoCo): ``obs["images"][cam]``
+renders while the env is at that observation's state, which includes after
+``env.restore`` of a snapshot taken at it; a probe's own observations become
+unreadable once it is restored away. The collector reads the frames it records
+right after ``env.step``, before ``observe``. To keep observations (a replay
+buffer, another process), ``copy.deepcopy`` / ``pickle`` them while they are
+current: that turns the images into a plain dict of frames.
 
 Parallel collection runs one explorer instance per worker process. Explorers
 that learn across episodes should set ``stateful = True``; the collector then
